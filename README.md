@@ -143,6 +143,39 @@ WEBHOOK_URL = "https://hook.eu1.make.com/..."
 ENABLE_CUSTOMER_CASE_HANDOFF = true
 ```
 
+Receipt extraction is opt-in. Set the top-level environment variable (or
+top-level Streamlit secret) `ENABLE_RECEIPT_OCR = "true"` and grant the app
+identity `textract:AnalyzeExpense` in Frankfurt (`eu-central-1`). Mark receipts
+and invoices using their dedicated upload field. Eligible JPEG, PNG and
+single-page PDFs are processed as image bytes. Originals stay in private S3
+in Stockholm. Oversized, unreadable or multi-page files go to human review.
+Receipt totals are suggestions, and the reviewer still checks the currency,
+relevant line items and supporting document.
+
+### Run the claim API locally
+
+Install `requirements-api.txt`, set `SAIDIA_API_TOKEN` to a private
+server-to-server token, and run `uvicorn saidia_api:app --host 127.0.0.1`.
+`GET /healthz` checks the HTTP service. Send JSON to `POST /claims` with
+`Authorization: Bearer <token>`. Supply `claimant_role`, `tracking_number`,
+`country`, `complaint_type`, `customer_email`, `complaint_details` and any
+applicable `declared_value`. Attachments carry `name`, `content_base64` and
+the optional `proof_of_value` flag. Use the existing app environment variables
+for database, S3, analysis and Make.
+
+The API returns the case reference, processing status and any confirmed Jira
+key. A duplicate active shipment returns HTTP 409. The local endpoint waits
+for processing to complete. Streamlit still uses its existing background
+worker. A production rollout needs a decision on durable background work and
+an upload path sized for the selected AWS host's request limit.
+
+The Make request includes receipt results in
+`case.grounded_case_analysis.receipt_extractions` and a ready-to-display
+`case.receipt_review_summary`. In Make, map the summary into the Jira
+description next to `case.declared_value`. Verify with synthetic evidence
+before enabling on the public app. Review costs per processed page before
+running live requests.
+
 Apply the SQL migrations in `migrations/` in numerical order, then index the policy library and start Streamlit:
 
 ```bash

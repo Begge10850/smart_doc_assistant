@@ -102,6 +102,10 @@ def _evidence_is_supplied(required_item: str, facts: Dict[str, Any]) -> bool:
 
     if normalized_required == "tracking number":
         return bool(facts.get("tracking_number"))
+    if normalized_required == "description of the parcel contents":
+        details = facts.get("complaint_details")
+        if details is not None:
+            return bool(_clean_optional(details.get("package_contents_description")))
     if normalized_required in {
         "delivery date",
         "actual delivery date",
@@ -263,6 +267,7 @@ def build_incident_case(
     source_file: str,
     source_document_hash: str,
     policy_result: Dict[str, Any],
+    complaint_details: Optional[Dict[str, Any]] = None,
 ) -> IncidentCase:
     """Validate extracted facts and enrich them with deterministic policy logic."""
     required_fact_keys = {
@@ -306,6 +311,8 @@ def build_incident_case(
             if date_field not in cleaned_facts["unresolved_fields"]:
                 cleaned_facts["unresolved_fields"].append(date_field)
 
+    if complaint_details is not None:
+        cleaned_facts["complaint_details"] = complaint_details
     assessment = _policy_assessment(cleaned_facts, policy_result)
     return IncidentCase(
         case_id=build_case_id(

@@ -45,6 +45,29 @@ POLICY_RESULT = {
 
 
 class IncidentCaseTests(unittest.TestCase):
+    def test_customer_parcel_contents_are_checked_as_structured_intake(self):
+        requirement = "description of the parcel contents"
+        facts = {
+            **FACTS,
+            "incident_type": "lost_parcel",
+            "evidence_supplied": ["Commercial invoice", requirement],
+        }
+        policy_result = {"policies": [{
+            **POLICY_RESULT["policies"][0],
+            "required_evidence": [requirement],
+        }]}
+        for description, missing in (("Two iPhone 17 Pro Max devices", []),
+                                     ("   ", [requirement])):
+            with self.subTest(description=description):
+                case = build_incident_case(
+                    facts,
+                    source_file="customer-submission",
+                    source_document_hash="case-test",
+                    policy_result=policy_result,
+                    complaint_details={"package_contents_description": description},
+                )
+                self.assertEqual(case.missing_required_evidence, missing)
+
     def test_case_id_is_stable_for_same_document_and_incident(self):
         first = build_case_id("abc123", "INC-002")
         second = build_case_id("abc123", "inc-002")

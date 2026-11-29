@@ -18,6 +18,7 @@ HANDOFF_TIMEOUT_SECONDS = 60
 MAX_WEBHOOK_RESPONSE_BYTES = 64 * 1024
 CUSTOMER_HANDOFF_EVENT_TYPE = "saidia.customer_case.ready_for_human_review"
 CUSTOMER_HANDOFF_EVENT_VERSION = "1.0"
+JIRA_ISSUE_KEY = re.compile(r"[A-Z][A-Z0-9]+-\d+")
 
 
 class CaseHandoffError(RuntimeError):
@@ -200,6 +201,19 @@ def build_customer_case_handoff_event(customer_case, *, download_url_factory, se
     ).strip().lower()
     case_fields["analysis_status"] = customer_case.get("analysis_status")
     case_fields["grounded_case_analysis"] = customer_case.get("case_analysis")
+    receipt_results = (customer_case.get("case_analysis") or {}).get("receipt_extractions") or []
+    if receipt_results:
+        review_lines = []
+        for result in receipt_results:
+            file_name = result.get("file_name") or "Uploaded receipt"
+            total = result.get("total_text")
+            currency = result.get("currency") or "currency unconfirmed"
+            if result.get("status") == "extracted_pending_review" and total:
+                note = f"Extracted total {total} ({currency}). Pending human review."
+            else:
+                note = "Total needs manual verification."
+            review_lines.append(f"- {file_name}: {note}")
+        case_fields["receipt_review_summary"] = "\n".join(review_lines)
     return {
         "event_type": CUSTOMER_HANDOFF_EVENT_TYPE,
         "event_version": CUSTOMER_HANDOFF_EVENT_VERSION,
@@ -256,11 +270,14 @@ def _parse_jira_result(response_text: str) -> Dict[str, Any]:
     try:
         response_data = json.loads(response_text)
     except (TypeError, ValueError):
-        # Generated prose can contain an unescaped quote when Make constructs
-        # JSON manually. Preserve only the non-sensitive Jira key rather than
-        # discarding the otherwise completed workflow response.
-        key_match = re.search(r"\b[A-Z][A-Z0-9]+-\d+\b", str(response_text))
-        return {"issue_key": key_match.group(0)} if key_match else {}
+        # A manually assembled Make response can contain unescaped prose.
+        # Recover only an explicit issue_key field, never a key-shaped word.
+        candidates = re.findall(
+            r'(?<!\\)"issue_key"\s*:\s*"([A-Z][A-Z0-9]+-\d+)"',
+            response_text,
+        )
+        keys = {key for key in candidates if not key.startswith("CASE-")}
+        return {"issue_key": keys.pop()} if len(keys) == 1 else {}
     if not isinstance(response_data, dict):
         return {}
 
@@ -282,6 +299,10 @@ def _parse_jira_result(response_text: str) -> Dict[str, Any]:
         if value is not None and str(value).strip():
             result[field] = str(value).strip()
 
+    issue_key = result.get("issue_key", "")
+    if not JIRA_ISSUE_KEY.fullmatch(issue_key) or issue_key.startswith("CASE-"):
+        result.pop("issue_key", None)
+
     jira_url = result.get("jira_url")
     if jira_url:
         parsed_url = urlparse(jira_url)
@@ -290,15 +311,17 @@ def _parse_jira_result(response_text: str) -> Dict[str, Any]:
             if not result.get("issue_key") and "browse" in path_parts:
                 browse_index = path_parts.index("browse")
                 if browse_index + 1 < len(path_parts):
-                    result["issue_key"] = path_parts[browse_index + 1]
+                    url_key = path_parts[browse_index + 1]
+                    if JIRA_ISSUE_KEY.fullmatch(url_key) and not url_key.startswith("CASE-"):
+                        result["issue_key"] = url_key
         else:
             result.pop("jira_url", None)
 
     issue_key = result.get("issue_key")
     jira_url = result.get("jira_url")
     if not issue_key:
-        result.pop("jira_url", None)
-    elif jira_url:
+        return {}
+    if jira_url:
         parsed_url = urlparse(jira_url)
         if parsed_url.scheme != "https" or not parsed_url.netloc:
             result.pop("jira_url", None)

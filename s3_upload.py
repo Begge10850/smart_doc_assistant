@@ -5,11 +5,13 @@ from pathlib import Path
 from uuid import uuid4
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError, NoCredentialsError, PartialCredentialsError
 from dotenv import load_dotenv
 import streamlit as st
 
 from evidence_config import EVIDENCE_DOWNLOAD_EXPIRY_SECONDS
+from receipt_ocr import TEXTRACT_REGION, read_receipt_total
 
 
 S3_BUCKET = "smart-doc-assistant-saidia"
@@ -57,6 +59,20 @@ def _create_s3_client():
         aws_session_token=session_token,
         region_name=REGION,
     )
+
+
+def scan_receipt(file_data, file_name):
+    """Call the Frankfurt expense endpoint using Saidia's AWS credentials."""
+    access_key, secret_key, session_token = _read_aws_credentials()
+    client = boto3.client(
+        "textract",
+        aws_access_key_id=access_key,
+        aws_secret_access_key=secret_key,
+        aws_session_token=session_token,
+        region_name=TEXTRACT_REGION,
+        config=Config(connect_timeout=3, read_timeout=12, retries={"total_max_attempts": 1}),
+    )
+    return read_receipt_total(file_data, file_name, analyze_expense=client.analyze_expense)
 
 
 def upload_to_s3(file_data, file_name):

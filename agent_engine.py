@@ -3,6 +3,7 @@ import re
 
 from openai import OpenAI
 
+from customer_intake import POLICY_EVIDENCE_BY_TYPE
 from incident_case import build_incident_case
 from policy_store import search_carrier_policies
 from qa_engine import _read_openai_settings, get_embedding_model
@@ -353,9 +354,31 @@ def prepare_incident_case(
     *,
     source_file,
     source_document_hash,
+    customer_complaint=None,
 ):
     """Extract document facts and enrich them with deterministic policy logic."""
     facts = extract_incident_facts(document_text)
+    if customer_complaint is not None:
+        submitted_categories = (
+            POLICY_EVIDENCE_BY_TYPE.get(category)
+            for category in customer_complaint.get("evidence_types", [])
+        )
+        facts.update({
+            "incident_id": customer_complaint["case_reference"],
+            "tracking_number": customer_complaint["tracking_number"],
+            "carrier": customer_complaint["carrier"],
+            "country": customer_complaint["country"],
+            "incident_type": customer_complaint["complaint_type"],
+            "delivery_date": customer_complaint["delivery_date"],
+            "reported_date": customer_complaint["reported_at"][:10],
+            "declared_value": customer_complaint["declared_value"],
+            "evidence_supplied": [
+                f"{category} (claimant-labelled, pending human review)"
+                for category in dict.fromkeys(submitted_categories)
+                if category and customer_complaint.get("evidence")
+            ],
+            "is_logistics_incident": True,
+        })
     core_incident_facts = (
         facts.get("incident_id"),
         facts.get("tracking_number"),
@@ -380,6 +403,10 @@ def prepare_incident_case(
         source_file=source_file,
         source_document_hash=source_document_hash,
         policy_result=policy_result,
+        complaint_details=(
+            customer_complaint.get("complaint_details", {})
+            if customer_complaint is not None else None
+        ),
     )
 
 

@@ -5,7 +5,6 @@ from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
-import tempfile
 import time
 from zoneinfo import ZoneInfo
 
@@ -20,11 +19,7 @@ from agent_engine import (
 )
 from case_handoff import (
     CaseHandoffError,
-    CUSTOMER_HANDOFF_EVENT_TYPE,
-    CUSTOMER_HANDOFF_EVENT_VERSION,
-    customer_case_handoff_enabled,
     send_case_to_make,
-    send_customer_case_to_make,
 )
 from customer_intake import (
     COMPLAINT_TYPE_LABELS,
@@ -32,18 +27,19 @@ from customer_intake import (
     CONFIGURED_CARRIER,
     DUPLICATE_CASE_MESSAGE,
     EVIDENCE_TYPE_LABELS,
-    POLICY_EVIDENCE_BY_TYPE,
-    IMAGE_EVIDENCE_TYPES,
     SUPPORTED_COUNTRIES,
     SUPPORTED_EVIDENCE_TYPES,
     build_customer_complaint,
     validate_customer_submission,
 )
-from rag_pipeline import process_document
+from customer_processing import (
+    complaint_delivery_date_label,
+    complete_customer_case_processing,
+    process_customer_case_in_background,
+    process_uploaded_bytes,
+)
 from s3_upload import (
     S3UploadError,
-    create_private_evidence_download_url,
-    upload_evidence_to_s3,
     upload_to_s3,
 )
 from embedding_config import EMBEDDING_MODEL
@@ -53,15 +49,10 @@ from database import (
     create_customer_case,
     document_has_embeddings,
     find_active_customer_case,
-    get_customer_case_for_handoff,
     record_duplicate_submission_attempt,
     record_processing_event,
     save_document_chunks,
-    save_customer_case_analysis,
-    save_customer_workflow_result,
-    search_document_chunks,
     update_customer_case_status,
-    update_customer_evidence,
     upsert_document,
 )
 
@@ -112,6 +103,7 @@ CUSTOMER_FORM_WIDGET_KEYS = [
     "customer_evidence_types",
     "customer_declared_value",
     "customer_evidence_files",
+    "customer_proof_of_value_files",
     "customer_additional_information",
 ]
 
@@ -148,333 +140,6 @@ def return_to_case_options():
     st.session_state.pop("duplicate_case_reference", None)
     st.session_state.customer_intake_view = "landing"
 
-def run_customer_stage(
-    case_reference, stage, function, *args, evidence_id=None, function_kwargs=None
-):
-    """Run one case stage and persist latency without logging customer content."""
-    started_at = time.perf_counter()
-    try:
-        result = function(*args, **(function_kwargs or {}))
-    except Exception as exc:
-        duration_ms = round((time.perf_counter() - started_at) * 1000, 2)
-        try:
-            record_processing_event(
-                case_reference=case_reference,
-                evidence_id=evidence_id,
-                stage=stage,
-                duration_ms=duration_ms,
-                status="failed",
-                error_category=type(exc).__name__,
-            )
-        except Exception:
-            pass
-        raise
-
-    duration_ms = round((time.perf_counter() - started_at) * 1000, 2)
-    record_processing_event(
-        case_reference=case_reference,
-        evidence_id=evidence_id,
-        stage=stage,
-        duration_ms=duration_ms,
-        status="completed",
-    )
-    return result
-
-
-def process_customer_evidence(complaint):
-    """Store images for people and route text documents to the RAG index."""
-    for item in complaint["evidence"]:
-        file_data = item.pop("data")
-        extension = Path(item["file_name"]).suffix.lower().lstrip(".")
-        item["evidence_kind"] = "image" if extension in IMAGE_EVIDENCE_TYPES else "document"
-        item["s3_object_key"] = run_customer_stage(
-            complaint["case_reference"],
-            "s3_upload",
-            upload_evidence_to_s3,
-            file_data,
-            item["file_name"],
-            complaint["case_reference"],
-            evidence_id=item["evidence_id"],
-        )
-        item["upload_status"] = "stored_private"
-
-        if item["evidence_kind"] == "image":
-            item["processing_status"] = "ready_for_human_review"
-            update_customer_evidence(item)
-            continue
-
-        result = run_customer_stage(
-            complaint["case_reference"],
-            "document_extraction",
-            process_uploaded_bytes,
-            file_data,
-            item["file_name"],
-            evidence_id=item["evidence_id"],
-        )
-        extracted_text = result["text"]
-        metadata = result["metadata"]
-        chunks = run_customer_stage(
-            complaint["case_reference"],
-            "document_chunking",
-            chunk_text,
-            extracted_text,
-            evidence_id=item["evidence_id"],
-        )
-        if not chunks:
-            raise RuntimeError("The evidence document produced no searchable text.")
-        document_hash = hashlib.sha256(file_data).hexdigest()
-        document_id = run_customer_stage(
-            complaint["case_reference"],
-            "document_persistence",
-            upsert_document,
-            evidence_id=item["evidence_id"],
-            function_kwargs={
-                "document_hash": document_hash,
-                "original_file_name": item["file_name"],
-                "s3_object_key": item["s3_object_key"],
-                "content_type": item["content_type"],
-                "size_bytes": item["size_bytes"],
-                "document_kind": metadata.get("document_kind"),
-                "extraction_method": metadata.get("extraction_method"),
-                "used_vision": metadata.get("used_vision", False),
-                "page_count": metadata.get("page_count"),
-                "extracted_word_count": metadata.get("extracted_word_count"),
-                "extracted_character_count": metadata.get(
-                    "extracted_character_count"
-                ),
-                "extracted_text": extracted_text,
-                "processing_status": "processed",
-            },
-        )
-        embeddings = run_customer_stage(
-            complaint["case_reference"],
-            "embedding",
-            embed_chunks,
-            chunks,
-            evidence_id=item["evidence_id"],
-        )
-        run_customer_stage(
-            complaint["case_reference"],
-            "vector_persistence",
-            save_document_chunks,
-            evidence_id=item["evidence_id"],
-            function_kwargs={
-                "document_id": document_id,
-                "chunks": chunks,
-                "embeddings": embeddings,
-                "embedding_model": EMBEDDING_MODEL,
-            },
-        )
-        item.update({
-            "document_id": document_id,
-            "chunk_count": len(chunks),
-            "extraction_metadata": metadata,
-            "processing_status": "indexed",
-        })
-        update_customer_evidence(item)
-
-    complaint["downstream_processing_status"] = "evidence_processed"
-    update_customer_case_status(
-        complaint["case_reference"], "evidence_processed"
-    )
-    return complaint
-
-
-def retrieve_customer_evidence_context(complaint):
-    """Retrieve focused document passages for grounded case preparation."""
-    searchable_items = [
-        item for item in complaint["evidence"] if item.get("document_id")
-    ]
-    if not searchable_items:
-        return []
-    queries = [
-        "shipment tracking number carrier country delivery date",
-        "invoice purchase price declared value proof of value",
-        "description of parcel damage loss delay or non-delivery",
-    ]
-    query_embeddings = embed_chunks(queries)
-    excerpts = []
-    for item in searchable_items:
-        document_id = item["document_id"]
-        seen_chunks = set()
-        for query, query_embedding in zip(queries, query_embeddings):
-            rows = search_document_chunks(
-                document_id=document_id,
-                query_embedding=query_embedding,
-                limit=2,
-            )
-            for chunk_index, chunk_text_value, similarity in rows:
-                if chunk_index in seen_chunks:
-                    continue
-                seen_chunks.add(chunk_index)
-                excerpts.append(
-                    f"[Evidence: {item['file_name']}; chunk {chunk_index}; "
-                    f"similarity {float(similarity):.3f}]\n{chunk_text_value}"
-                )
-    return excerpts
-
-
-def prepare_customer_case_analysis(complaint):
-    """Prepare a grounded case using structured intake and retrieved evidence."""
-    evidence_labels = []
-    for item in complaint["evidence"]:
-        if item.get("evidence_kind") == "image":
-            evidence_labels.append(
-                f"Customer-uploaded photograph: {item['file_name']} "
-                "(stored for human review; not automatically interpreted)"
-            )
-        else:
-            evidence_labels.append(f"Searchable document: {item['file_name']}")
-
-    retrieved_excerpts = retrieve_customer_evidence_context(complaint)
-    source_text = "\n".join([
-        "Customer logistics complaint",
-        f"Incident ID: {complaint['case_reference']}",
-        f"Tracking number: {complaint['tracking_number']}",
-        f"Carrier: {complaint['carrier']}",
-        f"Country: {complaint['country']}",
-        f"Delivery date: {complaint['delivery_date'] or 'Not applicable or unknown'}",
-        f"Declared value: {complaint['declared_value'] or 'Not supplied'}",
-        f"Incident type: {complaint['complaint_type']}",
-        f"Reported date: {complaint['reported_at'][:10]}",
-        f"Claimant role: {complaint['claimant_role']}",
-        f"Customer statement: {complaint['additional_information'] or 'Not supplied'}",
-        "Complaint-specific facts: "
-        + json.dumps(complaint.get("complaint_details", {}), sort_keys=True),
-        "Evidence supplied: "
-        + "; ".join(
-            POLICY_EVIDENCE_BY_TYPE.get(item, item)
-            for item in complaint.get("evidence_types", [])
-        ),
-        "Evidence available:",
-        *(f"- {label}" for label in evidence_labels),
-        "Retrieved evidence passages:",
-        *(retrieved_excerpts or ["- No searchable document passages were available."]),
-    ])
-    analysis = prepare_incident_case(
-        source_text,
-        source_file=f"{complaint['case_reference']}-customer-submission",
-        source_document_hash=hashlib.sha256(
-            complaint["case_reference"].encode("utf-8")
-        ).hexdigest(),
-    )
-    return analysis.to_dict()
-
-
-def complete_customer_case_processing(complaint):
-    """Prepare persisted evidence, analysis, and optional operational handoff."""
-    processing_started = time.perf_counter()
-    complaint = process_customer_evidence(complaint)
-
-    try:
-        analysis = run_customer_stage(
-            complaint["case_reference"],
-            "grounded_case_analysis",
-            prepare_customer_case_analysis,
-            complaint,
-        )
-        complaint["case_analysis"] = analysis
-        complaint["analysis_status"] = "completed"
-        save_customer_case_analysis(
-            complaint["case_reference"], analysis, "completed"
-        )
-    except (DocumentAgentError, NonIncidentDocumentError):
-        complaint["analysis_status"] = "needs_human_preparation"
-        save_customer_case_analysis(
-            complaint["case_reference"],
-            None,
-            "needs_human_preparation",
-        )
-
-    if customer_case_handoff_enabled():
-        handoff_event_id = f"customer-handoff-{complaint['case_reference']}"
-        try:
-            persisted_case = get_customer_case_for_handoff(
-                complaint["case_reference"]
-            )
-            handoff_receipt = run_customer_stage(
-                complaint["case_reference"],
-                "make_handoff",
-                send_customer_case_to_make,
-                persisted_case,
-                function_kwargs={
-                    "download_url_factory": create_private_evidence_download_url,
-                },
-            )
-        except Exception:
-            # The report remains safely received when an internal handoff fails.
-            try:
-                save_customer_workflow_result(
-                    case_reference=complaint["case_reference"],
-                    event_id=handoff_event_id,
-                    event_type=CUSTOMER_HANDOFF_EVENT_TYPE,
-                    event_version=CUSTOMER_HANDOFF_EVENT_VERSION,
-                    handoff_status="failed",
-                    error_message="The Make handoff did not complete.",
-                )
-            except Exception:
-                pass
-            complaint["downstream_processing_status"] = "handoff_failed"
-            update_customer_case_status(
-                complaint["case_reference"],
-                "handoff_failed",
-                "The Make handoff did not complete.",
-            )
-        else:
-            complaint["handoff_receipt"] = handoff_receipt
-            complaint["downstream_processing_status"] = "handoff_accepted"
-            update_customer_case_status(
-                complaint["case_reference"], "handoff_accepted"
-            )
-            try:
-                save_customer_workflow_result(
-                    case_reference=complaint["case_reference"],
-                    event_id=handoff_receipt["event_id"],
-                    event_type=CUSTOMER_HANDOFF_EVENT_TYPE,
-                    event_version=CUSTOMER_HANDOFF_EVENT_VERSION,
-                    handoff_status=handoff_receipt["status"],
-                    jira_result=handoff_receipt.get("jira_result"),
-                )
-            except Exception:
-                # A successful external handoff remains successful even if its
-                # local receipt needs an operational persistence retry.
-                pass
-    else:
-        complaint["downstream_processing_status"] = "ready_for_handoff"
-        update_customer_case_status(
-            complaint["case_reference"], "ready_for_handoff"
-        )
-
-    record_processing_event(
-        case_reference=complaint["case_reference"],
-        stage="submission_to_ready",
-        duration_ms=round(
-            (time.perf_counter() - processing_started) * 1000,
-            2,
-        ),
-        status="completed",
-    )
-    return complaint
-
-
-def process_customer_case_in_background(complaint):
-    """Finish evidence, analysis, and handoff after the case is acknowledged."""
-    try:
-        return complete_customer_case_processing(complaint)
-    except Exception as exc:
-        for evidence_item in complaint["evidence"]:
-            evidence_item.pop("data", None)
-        complaint["downstream_processing_status"] = "evidence_processing_failed"
-        complaint["processing_error"] = str(exc)
-        try:
-            update_customer_case_status(
-                complaint["case_reference"],
-                "evidence_processing_failed",
-                "Evidence processing did not complete.",
-            )
-        except Exception:
-            pass
-        return complaint
 
 
 def clear_document_session():
@@ -495,12 +160,6 @@ def render_agent_trace(tool_trace):
             )
 
 
-def process_uploaded_bytes(file_data, file_name):
-    """Process the original upload bytes without downloading the S3 copy."""
-    with tempfile.TemporaryDirectory(prefix="saidia-processing-") as temp_dir:
-        local_path = Path(temp_dir) / Path(file_name).name
-        local_path.write_bytes(file_data)
-        return process_document(str(local_path))
 
 
 def timed_call(function, *args):
@@ -646,6 +305,8 @@ def _render_bullets(items, *, empty_message):
         st.caption(empty_message)
 
 
+
+
 def render_jira_ticket(
     jira_result, *, fallback_action=None, case_details=None,
     saidia_analysis=None, human_review=None, evidence=None
@@ -664,6 +325,19 @@ def render_jira_ticket(
     ])
     if case_details:
         st.markdown("#### Case details")
+        details = case_details.get("complaint_details") or {}
+        if isinstance(details, dict):
+            case_details = {**case_details, **{
+                key: details[key] for key in (
+                    "package_contents_description", "carrier_recorded_delivery_date"
+                ) if details.get(key)
+            }}
+        date_label = complaint_delivery_date_label(case_details.get("complaint_type"))
+        tracking_date_fields = ()
+        if case_details.get("complaint_type") == "lost_parcel":
+            tracking_date_fields = ((
+                "carrier_recorded_delivery_date", "Date marked delivered by the carrier"
+            ),)
         _render_detail_table(case_details, (
             ("case_reference", "Case reference"),
             ("tracking_number", "Tracking number"),
@@ -673,7 +347,9 @@ def render_jira_ticket(
             ("carrier", "Carrier"),
             ("country", "Country"),
             ("reported_at", "Reported at"),
-            ("delivery_date", "Delivery date"),
+            ("delivery_date", date_label),
+            ("package_contents_description", "Parcel contents reported by the claimant"),
+            *tracking_date_fields,
             ("declared_value", "Declared value"),
             ("additional_information", "Additional information"),
             ("complaint_details", "Complaint-specific details"),
@@ -682,6 +358,22 @@ def render_jira_ticket(
 
     if saidia_analysis:
         st.markdown("#### Saidia grounded analysis")
+        receipt_results = saidia_analysis.get("receipt_extractions") or []
+        if receipt_results:
+            st.markdown("**Proof of value · pending human review**")
+            st.table([
+                {
+                    "File": receipt["file_name"],
+                    "Declared value": (case_details or {}).get("declared_value"),
+                    "Extracted total": receipt.get("total_text"),
+                    "Currency": receipt.get("currency"),
+                    "Review note": receipt.get("reason") or {
+                        "match": "Amounts match. Verify the receipt and relevant items.",
+                        "different": "Amounts differ. Verify the receipt and relevant items.",
+                    }.get(receipt.get("comparison"), "Verify the amount and currency manually."),
+                }
+                for receipt in receipt_results
+            ])
         if saidia_analysis.get("factual_summary"):
             st.markdown("**Factual summary**")
             st.write(saidia_analysis["factual_summary"])
@@ -701,7 +393,8 @@ def render_jira_ticket(
             {"Check": "Required evidence", "Result": assessment["evidence"]},
         ])
         if assessment["supporting_evidence"]:
-            st.markdown("**Evidence matched to policy requirements**")
+            st.markdown("**Policy requirements represented in the submission**")
+            st.caption("The reviewer still verifies any supporting files.")
             _render_bullets(assessment["supporting_evidence"], empty_message="")
         if assessment["missing"]:
             st.markdown("**Still needed or unresolved**")
@@ -941,6 +634,7 @@ elif customer_intake_view == "form":
 
     complaint_details = {}
     evidence_types = []
+    proof_of_value_files = []
     delivery_date = None
     with st.form("customer_complaint_form", clear_on_submit=False):
         claimant_role = st.radio(
@@ -983,6 +677,11 @@ elif customer_intake_view == "form":
                 "Latest carrier tracking status *",
                 placeholder="For example, departed regional hub on 12 August",
                 key="customer_tracking_status",
+            )
+            complaint_details["carrier_recorded_delivery_date"] = st.date_input(
+                "Date marked delivered by the carrier (if applicable)", value=None,
+                key="customer_carrier_recorded_delivery_date",
+                help="If tracking shows delivered and you did not receive the parcel, select that complaint type for the applicable policy.",
             )
             complaint_details["package_contents_description"] = st.text_area(
                 "Parcel contents *", key="customer_package_contents_description"
@@ -1045,7 +744,10 @@ elif customer_intake_view == "form":
         if incident_type:
             evidence_types = st.multiselect(
                 "Which evidence are you providing? (optional)",
-                options=list(COMPLAINT_REQUIREMENTS[incident_type]["required_evidence"]),
+                options=[
+                    category for category in COMPLAINT_REQUIREMENTS[incident_type]["required_evidence"]
+                    if category != "proof_of_value"
+                ],
                 format_func=lambda value: EVIDENCE_TYPE_LABELS[value],
                 key="customer_evidence_types",
                 help=(
@@ -1057,7 +759,15 @@ elif customer_intake_view == "form":
                 "You may submit now even if some required evidence is unavailable. "
                 "The reviewer will see what is missing."
             )
-        evidence_files = st.file_uploader(
+        if incident_type and "proof_of_value" in COMPLAINT_REQUIREMENTS[incident_type]["required_evidence"]:
+            proof_of_value_files = st.file_uploader(
+                "Receipts or invoices (optional)",
+                type=["pdf", "jpg", "jpeg", "png"],
+                accept_multiple_files=True,
+                help="Use this field for proof of value. Put damage and packaging photos in Supporting evidence.",
+                key="customer_proof_of_value_files",
+            )
+        supporting_files = st.file_uploader(
             "Supporting evidence",
             type=SUPPORTED_EVIDENCE_TYPES,
             accept_multiple_files=True,
@@ -1067,6 +777,9 @@ elif customer_intake_view == "form":
             ),
             key="customer_evidence_files",
         )
+        evidence_files = list(supporting_files) + list(proof_of_value_files)
+        if proof_of_value_files:
+            evidence_types = [*evidence_types, "proof_of_value"]
         additional_information = st.text_area(
             "Additional information",
             placeholder=(
@@ -1288,6 +1001,7 @@ if customer_intake_view == "form" and complaint_submitted:
         evidence_files,
         complaint_details=complaint_details,
         evidence_types=evidence_types,
+        photo_evidence_files=supporting_files,
     )
     if validation_errors:
         for validation_error in validation_errors:
@@ -1320,6 +1034,8 @@ if customer_intake_view == "form" and complaint_submitted:
             complaint_details=complaint_details,
             evidence_types=evidence_types,
         )
+        for item in complaint["evidence"][len(supporting_files):]:
+            item["evidence_category"] = "proof_of_value"
         try:
             case_creation_started = time.perf_counter()
             create_customer_case(complaint)

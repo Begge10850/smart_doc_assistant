@@ -88,7 +88,7 @@ EMAIL_PATTERN = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 def validate_customer_submission(
     tracking_number, country, delivery_date, complaint_type,
     customer_email, evidence_files, *, complaint_details=None,
-    evidence_types=None
+    evidence_types=None, photo_evidence_files=None
 ):
     """Return customer-facing validation errors without external side effects."""
     errors = []
@@ -122,9 +122,10 @@ def validate_customer_submission(
         errors.append("Upload the evidence files you identified.")
     image_evidence = {"damage_photo", "packaging_photo"}.intersection(selected_evidence)
     if image_evidence:
+        photo_files = evidence_files if photo_evidence_files is None else photo_evidence_files
         image_count = sum(
             Path(item.name).suffix.lower().lstrip(".") in IMAGE_EVIDENCE_TYPES
-            for item in (evidence_files or [])
+            for item in (photo_files or [])
         )
         if image_count < len(image_evidence):
             errors.append(

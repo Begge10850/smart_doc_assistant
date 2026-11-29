@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from case_handoff import (
     CaseHandoffError,
+    _parse_customer_make_response,
     build_customer_case_handoff_event,
     build_handoff_event,
     send_customer_case_to_make,
@@ -54,6 +55,26 @@ class CaseHandoffTests(unittest.TestCase):
             )
         self.assertEqual(receipt["jira_result"]["issue_key"], "KAN-38")
 
+    def test_invalid_make_json_prefers_explicit_issue_key_over_case_reference(self):
+        response = (
+            '{"case_reference":"CASE-20261129-40192F4AFF",'
+            '"title":"tracking says "package delivered"",'
+            '"jira_result":{"issue_key":"KAN-62"}}'
+        )
+        self.assertEqual(
+            _parse_customer_make_response(response),
+            {"jira_result": {"issue_key": "KAN-62"}},
+        )
+
+    def test_missing_jira_key_does_not_confirm_a_ticket(self):
+        for response in (
+            '{"case_reference":"CASE-20261129-40192F4AFF","title":"a "quote""}',
+            '{"jira_result":{"issue_key":"CASE-20261129","title":"Review"}}',
+            '{"jira_result":{"title":"Review"}}',
+        ):
+            with self.subTest(response=response):
+                self.assertNotIn("jira_result", _parse_customer_make_response(response))
+
     def test_customer_handoff_attaches_images_without_ai_interpretation(self):
         customer_case = {
             "case_reference": "CASE-20260826-ABC123",
@@ -96,6 +117,30 @@ class CaseHandoffTests(unittest.TestCase):
             event["evidence"][0]["attachment_url_expires_in_seconds"],
             3600,
         )
+
+    def test_customer_handoff_delivers_receipt_result_and_original_contents(self):
+        receipt = {
+            "evidence_id": 8, "file_name": "receipt.png",
+            "status": "extracted_pending_review", "total_text": "84,50",
+            "currency": "EUR", "comparison": "different",
+        }
+        event = build_customer_case_handoff_event({
+            "case_reference": "CASE-DEMO",
+            "downstream_processing_status": "evidence_processed",
+            "declared_value": "89.00",
+            "complaint_details": {"package_contents_description": "Two phones"},
+            "case_analysis": {"receipt_extractions": [receipt]},
+        }, download_url_factory=lambda _key: "https://signed.example/evidence")
+
+        case = event["case"]
+        self.assertEqual(case["declared_value"], "89.00")
+        self.assertEqual(case["complaint_details"]["package_contents_description"], "Two phones")
+        self.assertEqual(case["grounded_case_analysis"]["receipt_extractions"], [receipt])
+        self.assertEqual(
+            case["receipt_review_summary"],
+            "- receipt.png: Extracted total 84,50 (EUR). Pending human review.",
+        )
+        self.assertEqual(case["final_decision_owner"], "human_reviewer")
 
     def test_customer_handoff_uses_stable_idempotency_key(self):
         customer_case = {
