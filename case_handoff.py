@@ -209,7 +209,15 @@ def build_customer_case_handoff_event(customer_case, *, download_url_factory, se
             total = result.get("total_text")
             currency = result.get("currency") or "currency unconfirmed"
             if result.get("status") == "extracted_pending_review" and total:
-                note = f"Extracted total {total} ({currency}). Pending human review."
+                comparison = {
+                    "different": "Amount mismatch",
+                    "match": "Amounts match",
+                }.get(result.get("comparison"), "Comparison needs review")
+                declared = case_fields.get("declared_value") or "not supplied"
+                note = (
+                    f"{comparison}. Declared value {declared}. "
+                    f"Extracted total {total} ({currency}). Pending human review."
+                )
             else:
                 note = "Total needs manual verification."
             review_lines.append(f"- {file_name}: {note}")

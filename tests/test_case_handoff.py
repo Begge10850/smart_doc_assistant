@@ -138,7 +138,8 @@ class CaseHandoffTests(unittest.TestCase):
         self.assertEqual(case["grounded_case_analysis"]["receipt_extractions"], [receipt])
         self.assertEqual(
             case["receipt_review_summary"],
-            "- receipt.png: Extracted total 84,50 (EUR). Pending human review.",
+            "- receipt.png: Amount mismatch. Declared value 89.00. "
+            "Extracted total 84,50 (EUR). Pending human review.",
         )
         self.assertEqual(case["final_decision_owner"], "human_reviewer")
 
