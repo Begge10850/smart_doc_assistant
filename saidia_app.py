@@ -22,7 +22,7 @@ from case_handoff import (
     CaseHandoffError,
     send_case_to_make,
 )
-from claim_api_client import ClaimApiDuplicate, ClaimApiError, send_claim
+from claim_api_client import ClaimApiDuplicate, send_claim
 from customer_intake import (
     COMPLAINT_TYPE_LABELS,
     COMPLAINT_REQUIREMENTS,
@@ -458,6 +458,34 @@ def render_customer_processing_wait():
     )
 
 
+@st.fragment(run_every=1)
+def render_claim_submission_wait():
+    """Wait for the Azure claim without keeping the form on screen."""
+    submission = st.session_state.customer_claim_submission
+    if "future" not in submission:
+        executor = get_customer_processing_executor()
+        submission["future"] = executor.submit(send_claim, *submission.pop("arguments"))
+    future = submission["future"]
+    if not future.done():
+        st.status("Submitting your report…", state="running")
+        st.caption("Keep this page open while Saidia prepares your case and waits for Jira.")
+        return
+
+    try:
+        complaint = future.result()
+    except ClaimApiDuplicate as exc:
+        st.session_state.duplicate_case_reference = exc.case_reference
+        st.session_state.customer_intake_view = "duplicate"
+    except Exception:
+        st.session_state.customer_intake_view = "submission_unconfirmed"
+    else:
+        st.session_state.customer_complaint = complaint
+        st.session_state.customer_intake_view = "success"
+    st.session_state.reset_customer_form_on_rerun = True
+    st.session_state.pop("customer_claim_submission")
+    st.rerun()
+
+
 def render_incident_case(incident_case):
     """Lead with the workflow result and keep detailed analysis available."""
 
@@ -589,6 +617,8 @@ if st.session_state.pop("reset_customer_form_on_rerun", False):
 customer_intake_view = st.session_state.setdefault(
     "customer_intake_view", "landing"
 )
+if st.session_state.get("customer_claim_submission") is not None:
+    customer_intake_view = "submitting"
 
 if customer_intake_view == "landing":
     st.subheader("How can we help?")
@@ -794,6 +824,20 @@ elif customer_intake_view == "form":
         complaint_submitted = st.form_submit_button(
             "Submit complaint", use_container_width=True
         )
+
+elif customer_intake_view == "submitting":
+    render_claim_submission_wait()
+
+elif customer_intake_view == "submission_unconfirmed":
+    st.warning(
+        "We couldn't confirm your submission. It may already be recorded. "
+        "Check your case before submitting again."
+    )
+    st.button(
+        "Return to case options",
+        on_click=return_to_case_options,
+        key="unconfirmed_return_to_case_options",
+    )
 
 elif customer_intake_view == "processing":
     processing_complaint = st.session_state.get("customer_complaint")
@@ -1016,36 +1060,26 @@ if customer_intake_view == "form" and complaint_submitted:
             claim_api_url = os.getenv("SAIDIA_CLAIM_API_URL")
             claim_api_token = os.getenv("SAIDIA_API_TOKEN")
         if claim_api_url:
-            try:
-                with st.spinner("Submitting your report and preparing it for review…"):
-                    remote_case = send_claim(
-                        claim_api_url, claim_api_token,
-                        {
-                            "claimant_role": claimant_role,
-                            "tracking_number": tracking_number,
-                            "country": country,
-                            "complaint_type": incident_type,
-                            "customer_email": customer_email,
-                            "declared_value": declared_value,
-                            "additional_information": additional_information,
-                            "complaint_details": complaint_details,
-                            "evidence_types": evidence_types,
-                        },
-                        supporting_files, proof_of_value_files,
-                    )
-            except ClaimApiDuplicate as exc:
-                st.session_state.duplicate_case_reference = exc.case_reference
-                st.session_state.reset_customer_form_on_rerun = True
-                st.session_state.customer_intake_view = "duplicate"
-                st.rerun()
-            except ClaimApiError as exc:
-                st.error(str(exc))
-                st.stop()
-            else:
-                st.session_state.customer_complaint = remote_case
-                st.session_state.reset_customer_form_on_rerun = True
-                st.session_state.customer_intake_view = "success"
-                st.rerun()
+            st.session_state.customer_claim_submission = {
+                "arguments": (
+                    claim_api_url,
+                    claim_api_token,
+                    {
+                        "claimant_role": claimant_role,
+                        "tracking_number": tracking_number,
+                        "country": country,
+                        "complaint_type": incident_type,
+                        "customer_email": customer_email,
+                        "declared_value": declared_value,
+                        "additional_information": additional_information,
+                        "complaint_details": complaint_details,
+                        "evidence_types": evidence_types,
+                    },
+                    supporting_files,
+                    proof_of_value_files,
+                ),
+            }
+            st.rerun()
 
         existing_case = find_active_customer_case(
             tracking_number, CONFIGURED_CARRIER
