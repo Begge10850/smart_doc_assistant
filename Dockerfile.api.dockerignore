@@ -1,0 +1,8 @@
+**
+!Dockerfile.api
+!requirements.txt
+!requirements-api.txt
+!/*.py
+!policies/
+policies/**
+!policies/carrier_policies.json

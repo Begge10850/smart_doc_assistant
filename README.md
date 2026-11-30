@@ -147,8 +147,8 @@ Receipt extraction is opt-in. Set the top-level environment variable (or
 top-level Streamlit secret) `ENABLE_RECEIPT_OCR = "true"` and grant the app
 identity `textract:AnalyzeExpense` in Frankfurt (`eu-central-1`). Mark receipts
 and invoices using their dedicated upload field. Eligible JPEG, PNG and
-single-page PDFs are processed as image bytes. Originals stay in private S3
-in Stockholm. Oversized, unreadable or multi-page files go to human review.
+single-page PDFs are processed as image bytes. Originals stay in the configured
+private evidence store. Oversized, unreadable or multi-page files go to human review.
 Receipt totals are suggestions, and the reviewer still checks the currency,
 relevant line items and supporting document.
 
@@ -168,6 +168,26 @@ key. A duplicate active shipment returns HTTP 409. The local endpoint waits
 for processing to complete. Streamlit still uses its existing background
 worker. A production rollout needs a decision on durable background work and
 an upload path sized for the selected AWS host's request limit.
+
+Build the API container with `docker build -f Dockerfile.api -t saidia-api .`.
+It serves `GET /healthz` on port 8080. Supply the database URL and API token at
+runtime. For the complete workflow, also configure the OpenAI key, Make webhook
+and feature flags. On AWS, give the workload role access to read and write
+private case evidence in S3 and to call Textract in Frankfurt when OCR is enabled.
+The build context excludes local configuration and credentials.
+
+Set `AZURE_EVIDENCE_STORAGE_URL` to the Blob service URL to store new claim
+evidence in the private `customer-evidence` container. Set `AZURE_CLIENT_ID`
+for a user-assigned managed identity. The identity needs Storage Blob Data
+Contributor on the container and Storage Blob Delegator on the account so
+Make can download individual files through expiring links. Existing S3
+references still use the S3 download path. Receipt OCR still uses Textract.
+
+For the Streamlit form to submit to the hosted API, set
+`SAIDIA_CLAIM_API_URL` and the matching `SAIDIA_API_TOKEN` in Streamlit secrets.
+The form waits for the API to finish the claim before confirming submission.
+Configure the live integrations and verify a synthetic claim before enabling
+the remote route.
 
 The Make request includes receipt results in
 `case.grounded_case_analysis.receipt_extractions` and a ready-to-display

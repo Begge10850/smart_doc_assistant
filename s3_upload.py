@@ -22,8 +22,8 @@ class S3UploadError(RuntimeError):
     """A safe, user-facing S3 upload error."""
 
 
-def _read_aws_credentials():
-    """Read AWS credentials from Streamlit Cloud or the local environment."""
+def _aws_client_credentials():
+    """Use explicit Streamlit credentials when present, or let boto3 find a role."""
     load_dotenv()
 
     access_key = os.getenv("AWS_ACCESS_KEY_ID")
@@ -36,41 +36,39 @@ def _read_aws_credentials():
         secret_key = aws_secrets.get("AWS_SECRET_ACCESS_KEY", secret_key)
         session_token = aws_secrets.get("AWS_SESSION_TOKEN", session_token)
     except Exception:
-        # Local development is allowed to rely on environment variables.
-        # Do not include this exception in user-facing output because secret
-        # providers can include configuration details in their messages.
+        # Streamlit secrets may be unavailable in the API or local runtime.
         pass
 
+    if not any((access_key, secret_key, session_token)):
+        return {}
     if not access_key or not secret_key:
         raise S3UploadError(
-            "AWS credentials are missing. Configure the aws section in "
+            "AWS credentials are incomplete. Configure the aws section in "
             "Streamlit secrets or set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY."
         )
 
-    return access_key, secret_key, session_token
+    return {
+        "aws_access_key_id": access_key,
+        "aws_secret_access_key": secret_key,
+        "aws_session_token": session_token,
+    }
 
 
 def _create_s3_client():
-    access_key, secret_key, session_token = _read_aws_credentials()
     return boto3.client(
         "s3",
-        aws_access_key_id=access_key,
-        aws_secret_access_key=secret_key,
-        aws_session_token=session_token,
         region_name=REGION,
+        **_aws_client_credentials(),
     )
 
 
 def scan_receipt(file_data, file_name):
     """Call the Frankfurt expense endpoint using Saidia's AWS credentials."""
-    access_key, secret_key, session_token = _read_aws_credentials()
     client = boto3.client(
         "textract",
-        aws_access_key_id=access_key,
-        aws_secret_access_key=secret_key,
-        aws_session_token=session_token,
         region_name=TEXTRACT_REGION,
         config=Config(connect_timeout=3, read_timeout=12, retries={"total_max_attempts": 1}),
+        **_aws_client_credentials(),
     )
     return read_receipt_total(file_data, file_name, analyze_expense=client.analyze_expense)
 

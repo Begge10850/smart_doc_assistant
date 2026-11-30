@@ -137,7 +137,7 @@ def prepare_intake(payload):
     return complaint
 
 
-def submit_case(complaint):
+def submit_case(complaint, *, include_case=False):
     from customer_processing import process_customer_case_in_background
     from database import (
         DuplicateActiveShipmentError,
@@ -167,11 +167,41 @@ def submit_case(complaint):
 
     result = process_customer_case_in_background(complaint)
     jira = result.get("handoff_receipt", {}).get("jira_result", {})
-    return {
+    response = {
         "case_reference": complaint["case_reference"],
         "processing_status": result["downstream_processing_status"],
         "jira_issue_key": jira.get("issue_key"),
     }
+    if include_case:
+        receipt = result.get("handoff_receipt") or {}
+        response["case"] = {
+            key: complaint.get(key)
+            for key in (
+                "case_reference", "tracking_number", "customer_email", "complaint_type",
+                "claimant_role", "carrier", "country", "reported_at", "delivery_date",
+                "declared_value", "additional_information", "complaint_details",
+                "evidence_types",
+            )
+        }
+        response["case"].update({
+            "downstream_processing_status": result["downstream_processing_status"],
+            "analysis_status": result.get("analysis_status"),
+            "case_analysis": result.get("case_analysis"),
+            "handoff_receipt": {
+                field: receipt[field]
+                for field in ("event_id", "http_status", "jira_result")
+                if field in receipt
+            },
+            "evidence": [
+                {
+                    field: item.get(field)
+                    for field in ("file_name", "content_type", "processing_status",
+                                  "document_id", "evidence_kind")
+                }
+                for item in result.get("evidence", [])
+            ],
+        })
+    return response
 
 
 @app.get("/healthz")
@@ -180,7 +210,7 @@ def health():
 
 
 @app.post("/claims", status_code=201)
-async def create_claim(request: Request):
+async def create_claim(request: Request, include_case: bool = False):
     token = os.getenv("SAIDIA_API_TOKEN")
     if not token:
         raise HTTPException(503, "Claim intake is unavailable.")
@@ -197,4 +227,6 @@ async def create_claim(request: Request):
         payload = IntakeRequest.model_validate_json(body)
     except ValidationError:
         raise HTTPException(422, "Invalid claim input.") from None
-    return await run_in_threadpool(lambda: submit_case(prepare_intake(payload)))
+    return await run_in_threadpool(
+        lambda: submit_case(prepare_intake(payload), include_case=include_case)
+    )

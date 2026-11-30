@@ -29,7 +29,8 @@ from database import (
 from embedding_config import EMBEDDING_MODEL
 from rag_pipeline import process_document
 from receipt_ocr import receipt_value_comparison
-from s3_upload import create_private_evidence_download_url, scan_receipt, upload_evidence_to_s3
+from evidence_storage import create_evidence_download_url, upload_customer_evidence
+from s3_upload import scan_receipt
 from vector_store import chunk_text, embed_chunks
 
 
@@ -74,8 +75,8 @@ def process_customer_evidence(complaint):
         item["evidence_kind"] = "image" if extension in IMAGE_EVIDENCE_TYPES else "document"
         item["s3_object_key"] = run_customer_stage(
             complaint["case_reference"],
-            "s3_upload",
-            upload_evidence_to_s3,
+            "evidence_upload",
+            upload_customer_evidence,
             file_data,
             item["file_name"],
             complaint["case_reference"],
@@ -325,7 +326,7 @@ def complete_customer_case_processing(complaint):
                 send_customer_case_to_make,
                 persisted_case,
                 function_kwargs={
-                    "download_url_factory": create_private_evidence_download_url,
+                    "download_url_factory": create_evidence_download_url,
                 },
             )
         except Exception:
@@ -405,7 +406,7 @@ def process_customer_case_in_background(complaint):
 
 
 def process_uploaded_bytes(file_data, file_name):
-    """Process the original upload bytes without downloading the S3 copy."""
+    """Process the original upload bytes without downloading the stored copy."""
     with tempfile.TemporaryDirectory(prefix="saidia-processing-") as temp_dir:
         local_path = Path(temp_dir) / Path(file_name).name
         local_path.write_bytes(file_data)

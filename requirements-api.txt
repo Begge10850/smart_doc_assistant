@@ -2,3 +2,5 @@
 fastapi
 uvicorn
 httpx
+azure-identity
+azure-storage-blob

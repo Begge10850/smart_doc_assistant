@@ -68,6 +68,33 @@ class SaidiaApiTests(unittest.TestCase):
         database.create_customer_case.assert_not_called()
         process.assert_not_called()
 
+    def test_form_response_omits_storage_keys_and_processing_errors(self):
+        process = Mock(return_value={
+            "downstream_processing_status": "handoff_accepted",
+            "processing_error": "Internal details",
+            "evidence": [{
+                "file_name": "receipt.png",
+                "processing_status": "ready_for_human_review",
+                "s3_object_key": "azure-blob:private",
+                "data": b"private",
+            }],
+            "handoff_receipt": {"jira_result": {"issue_key": "KAN-62"}},
+        })
+        with patch.dict(sys.modules, {
+            "database": self.fake_database(),
+            "customer_processing": SimpleNamespace(process_customer_case_in_background=process),
+        }):
+            response = self.client.post(
+                "/claims?include_case=true", json=self.payload, headers=self.headers,
+            )
+        self.assertEqual(response.status_code, 201)
+        case = response.json()["case"]
+        self.assertEqual(case["handoff_receipt"]["jira_result"]["issue_key"], "KAN-62")
+        self.assertEqual(case["evidence"][0]["file_name"], "receipt.png")
+        self.assertNotIn("processing_error", case)
+        self.assertNotIn("s3_object_key", case["evidence"][0])
+        self.assertNotIn("data", case["evidence"][0])
+
     def test_unauthenticated_or_incomplete_claim_never_reaches_storage(self):
         with patch("saidia_api.submit_case") as submit:
             self.assertEqual(self.client.post("/claims", json=self.payload).status_code, 401)
