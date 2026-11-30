@@ -4,3 +4,4 @@ uvicorn
 httpx
 azure-identity
 azure-storage-blob
+azure-ai-documentintelligence

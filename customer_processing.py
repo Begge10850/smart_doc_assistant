@@ -8,6 +8,7 @@ import tempfile
 import time
 
 from agent_engine import DocumentAgentError, NonIncidentDocumentError, prepare_incident_case
+from azure_receipt_ocr import scan_azure_receipt
 from case_handoff import (
     CUSTOMER_HANDOFF_EVENT_TYPE,
     CUSTOMER_HANDOFF_EVENT_VERSION,
@@ -88,9 +89,12 @@ def process_customer_evidence(complaint):
             result = {"status": "manual_review", "reason": "Receipt OCR is disabled."}
             if os.getenv("ENABLE_RECEIPT_OCR", "").strip().lower() == "true":
                 try:
+                    azure_ocr_endpoint = os.getenv("AZURE_RECEIPT_OCR_ENDPOINT")
+                    scan = scan_azure_receipt if azure_ocr_endpoint else scan_receipt
                     result = run_customer_stage(
-                        complaint["case_reference"], "receipt_ocr", scan_receipt,
+                        complaint["case_reference"], "receipt_ocr", scan,
                         file_data, item["file_name"], evidence_id=item["evidence_id"],
+                        function_kwargs={"endpoint": azure_ocr_endpoint} if azure_ocr_endpoint else None,
                     )
                 except Exception:
                     result = {
@@ -99,7 +103,7 @@ def process_customer_evidence(complaint):
                     }
             if result["status"] == "extracted_pending_review":
                 result["comparison"] = receipt_value_comparison(
-                    result.get("total_text"), result.get("currency"),
+                    result.get("total_amount") or result.get("total_text"), result.get("currency"),
                     complaint.get("declared_value"),
                 )
             complaint.setdefault("receipt_extractions", []).append({

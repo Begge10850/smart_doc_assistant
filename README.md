@@ -181,7 +181,12 @@ evidence in the private `customer-evidence` container. Set `AZURE_CLIENT_ID`
 for a user-assigned managed identity. The identity needs Storage Blob Data
 Contributor on the container and Storage Blob Delegator on the account so
 Make can download individual files through expiring links. Existing S3
-references still use the S3 download path. Receipt OCR still uses Textract.
+references still use the S3 download path. Set `ENABLE_RECEIPT_OCR=true`
+and `AZURE_RECEIPT_OCR_ENDPOINT` to use Azure Document Intelligence for receipts.
+Grant the workload identity Cognitive Services User on the Document Intelligence
+resource. The Azure free-tier OCR path accepts JPEG, PNG, and readable single-page
+PDF files up to 4 MB. Other receipts remain available for human review.
+Deployments without the Azure OCR endpoint continue to use Textract when OCR is enabled.
 
 For the Streamlit form to submit to the hosted API, set
 `SAIDIA_CLAIM_API_URL` and the matching `SAIDIA_API_TOKEN` in Streamlit secrets.
