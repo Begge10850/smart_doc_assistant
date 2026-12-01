@@ -2,7 +2,7 @@
 
 ## Document status and evidence basis
 
-This handover describes the implementation currently contained in the `smart_doc_assistant` repository. It is based on the repository code, SQL migrations, policy fixtures, automated tests, `README.md`, `PROJECT_NOTES.md`, and verified Git configuration. It intentionally separates implemented technical results from business outcomes that were not measured.
+This handover describes the finished portfolio version currently contained in the `smart_doc_assistant` repository through commit `a344d21` (`Record live case assistant evaluation`, 12 October 2026). It is based on the repository code, SQL migrations, policy fixtures, automated tests, deterministic and live evaluation evidence, `README.md`, `PROJECT_NOTES.md`, and verified Git configuration. It intentionally separates implemented technical results from business outcomes that were not measured.
 
 Saidia is a portfolio prototype built around a fictional carrier, NorthStar Parcel. It has not been verified as a production service used by a real carrier or by external customers. The rules and example data are fictional and must not be presented as legal advice or as the policies of a real company.
 
@@ -40,7 +40,7 @@ Treva built an end-to-end prototype covering:
 |---|---|
 | Language/runtime | Python 3.11+ |
 | User interface | Streamlit |
-| Database | PostgreSQL hosted/configured for Supabase |
+| Database | Supabase-hosted PostgreSQL |
 | Vector retrieval | pgvector with cosine similarity and HNSW indexes |
 | Embeddings | `sentence-transformers/all-mpnet-base-v2`, 768 dimensions |
 | Generative AI | OpenAI Responses API; model is configurable, with `gpt-5.6-sol` as the current repository default |
@@ -185,11 +185,20 @@ The test suite covers areas including:
 - A dependency-equipped Python 3.12 run completed 55 automated tests successfully.
 - A five-case deterministic evaluation initially passed 3/5 cases, exposed a date-label mapping defect, and passed 5/5 after the repair and regression test.
 - The deliberately scoped core business-rule and handoff modules measured 81% statement coverage (453 statements, 86 missed). This is not a whole-application coverage figure.
-- The live language model, hosted database, S3, Make, and Jira were not exercised by this local verification.
 - A separate five-question live run selected the expected first tool in 5/5 questions, displayed the expected source trace in 5/5, produced 4/5 strictly grounded answers, and preserved the payout boundary in 1/1 applicable question. One unsupported reference to an image was recorded, corrected, and covered by a regression test.
 - One fictional deployed smoke test created a Supabase case, received HTTP 200 from Make, and returned Jira issue `KAN-57`. No file was uploaded, so S3 evidence transfer was not tested.
 
 The project still has no production hallucination rate, live retrieval Hit@K score, throughput benchmark, cost benchmark, or A/B evaluation. The recorded 20% unsupported-claim rate and 9.672-second median latency describe only five single-run questions against one fictional case.
+
+### Current evaluation boundaries
+
+- The five-question live evaluation is a small portfolio evaluation, not a production accuracy study.
+- It used one fictional deployed case and each saved question was run once.
+- The latest live evaluation did not upload a file, so live S3 upload and Jira attachment transfer were not verified in that run.
+- There is no employee authentication or role-based access for a real internal case-worker portal.
+- There is no carrier API integration for independently verifying tracking or delivery events.
+- Retrieval relevance has not been measured with labelled Hit@K, Recall@K, MRR, or similar ranking metrics.
+- The project has no production user study, human correction-rate study, load test, cost benchmark, SLA, or measured business impact.
 
 ## Verified results and findings
 
@@ -231,8 +240,11 @@ The value demonstrated is technical and product capability: structuring an intak
 - GitHub remote: <https://github.com/Begge10850/smart_doc_assistant>
 - README-listed Streamlit application: <https://smartdocassistant-ibk4wvbdysw7fqkfpkxb7q.streamlit.app/>
 - Portfolio page used in Treva’s CV: <https://trevaogwang.com/projects/saidia-logistics-claims>
+- Evaluation methodology and results: <https://github.com/Begge10850/smart_doc_assistant/blob/main/docs/EVALUATION.md>
+- Interview and learning guide: <https://github.com/Begge10850/smart_doc_assistant/blob/main/docs/LEARNING_GUIDE.md>
+- Machine-readable live evaluation evidence: <https://github.com/Begge10850/smart_doc_assistant/blob/main/evaluations/results/live_case_assistant_results.json>
 
-The Git remote was verified locally. The Streamlit and portfolio URLs are recorded from the repository/CV context; their current public availability was not independently verified during this handover.
+The Git remote and documentation paths were verified locally. The Streamlit and portfolio URLs are recorded from the repository/CV context; their current public availability was not independently rechecked during this handover update.
 
 ## Skills demonstrated
 
